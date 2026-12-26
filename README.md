@@ -31,13 +31,14 @@ junhui-dlog2-lut/
 
 ### 方式一：作为 AI Skill 安装（推荐）
 
-把仓库克隆到 AI 应用的 skills 目录。以 WorkBuddy 为例：
+把仓库克隆到 WorkBuddy 用户级技能目录 `~/.workbuddy-ai/skills/`，文件夹名保持 `junhui-dlog2-lut`、内部相对结构不变：
 
 ```bash
+# 若已手动装过同名技能，先备份再克隆，避免 git clone 报「目标目录已存在」
+[ -d ~/.workbuddy-ai/skills/junhui-dlog2-lut ] && mv ~/.workbuddy-ai/skills/junhui-dlog2-lut ~/.workbuddy-ai/skills/junhui-dlog2-lut.bak
+
 git clone https://github.com/sdwfcmj/junhui-dlog2-lut.git ~/.workbuddy-ai/skills/junhui-dlog2-lut
 ```
-
-（把 `sdwfcmj` 换成仓库实际所属账号；其他 AI 应用换成各自的 skills 目录即可，保持文件夹名 `junhui-dlog2-lut` 与内部相对结构不变。）
 
 以后更新技能：
 
@@ -45,7 +46,9 @@ git clone https://github.com/sdwfcmj/junhui-dlog2-lut.git ~/.workbuddy-ai/skills
 cd ~/.workbuddy-ai/skills/junhui-dlog2-lut && git pull
 ```
 
-不想用 git 也可以直接在本仓库页面点 **Code → Download ZIP**，解压后把 `junhui-dlog2-lut` 文件夹放进 skills 目录。
+其他 AI 应用请换成各自的 skills 目录，同样保持文件夹名 `junhui-dlog2-lut` 与内部相对结构不变。
+
+不想用 git 也可以直接在本仓库页面点 **Code → Download ZIP**，解压后把 `junhui-dlog2-lut` 文件夹放进 `~/.workbuddy-ai/skills/`（若已存在同名目录，先备份或移除）。
 
 ### 方式二：只当命令行脚本用
 
