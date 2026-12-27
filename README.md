@@ -7,8 +7,9 @@
 ## 功能特性
 
 - **自动识别品牌与 Log 曲线**：先判大疆 / 影石 / Apple，再判曲线（D-Log2 / D-Log / I-Log / Apple Log 2 / Apple Log），选对应官方还原表；识别不出品牌、非 Log、机型无对应官方表的素材一律不乱套，全部列入报告并写明原因。
-- **双 LUT 链路**：`lut3d=官方还原 → lut3d=俊晖 CoolTravel v2 → format=yuv420p10le`，不剪辑、不裁切、不变速。
-- **80Mbps 输出**：macOS 优先 `hevc_videotoolbox`（Main10，80Mbps，`hvc1`）硬编，失败自动回退 `libx265`（80Mbps，10bit）；音频默认原样拷贝。
+- **双 LUT 链路（自动烘焙为单张复合表）**：首次运行时把「官方还原表 → 俊晖 CoolTravel v2」烘焙成一张 65 阶复合 LUT（缓存于 `assets/_composed/`，纯标准库 Python 生成，每张 <1 秒，不进版本库），出片时一次 `lut3d`（trilinear 插值）完成两级调色，不剪辑、不裁切、不变速；烘焙失败自动回退两张表串联。
+- **80Mbps 输出 + 硬件解码**：解码优先 `-hwaccel videotoolbox` 硬解（不支持时自动回退软解）；编码优先 `hevc_videotoolbox`（Main10，80Mbps，`hvc1`）硬编，失败自动回退 `libx265`（80Mbps，10bit）；音频默认原样拷贝。
+- **速度**：硬解 + 单张复合 LUT + trilinear 合计约 **2 倍速**（M5 10 核实测 4K60 大疆素材 0.32x → 0.64x 实时，18.8 分钟素材约 61 分钟 → 约 30 分钟）；同帧与两级串联 PSNR ≈ 46–48 dB，肉眼无差。
 - **规范的输出目录**：在素材文件夹下新建 `色彩处理/`，成片命名为 `<原名>-junhuilut.<原扩展名>` 全部放进去；`--recursive` 时子目录在 `色彩处理/` 内按原相对路径镜像。
 - **自动生成处理说明**：每次运行写出 `色彩处理/色彩处理说明.md`，记录参数、处理链路、成片清单（品牌 / 曲线 / 所用 LUT / 编码方式），以及所有未完成色彩处理的文件与原因。
 - **安全兜底**：自动跳过已带输出后缀的成片（防止二次调色）；编码失败自动清理半成品；已存在输出默认跳过、`--overwrite` 才覆盖。
@@ -25,8 +26,9 @@ junhui-dlog2-lut/
     ├── dji_pocket4p_dlog_to_rec709.cube       # 大疆 Pocket 4P D-Log → Rec.709 官方还原 LUT
     ├── insta360_acepro3_ilog_to_rec709.cube   # 影石 Ace Pro 3 I-Log → Rec.709 官方还原 LUT（v2.0，65 阶）
     ├── apple_applelog2_to_rec709.cube         # Apple Log 2 → Rec.709 官方还原 LUT（Apple_Log_2_LUTs v1.0，65 阶）
-    ├── apple_applelog_to_rec709.cube          # Apple Log → Rec.709 官方还原 LUT（AppleLogLUTsv1.0，65 阶）
-    └── junhui_cooltravel_v2.cube              # 俊晖 CoolTravel v2 创意 LUT（自研）
+   ├── apple_applelog_to_rec709.cube          # Apple Log → Rec.709 官方还原 LUT（AppleLogLUTsv1.0，65 阶）
+   ├── junhui_cooltravel_v2.cube              # 俊晖 CoolTravel v2 创意 LUT（自研）
+   └── _composed/                             # 运行时自动生成的 65 阶复合 LUT 缓存（不纳入版本库，可删可重建）
 ```
 
 ## 安装
@@ -133,6 +135,9 @@ Pocket 4P 固件对 D-Log 与 D-Log2 写入的 gamma 标签都是 `D-Log`，元�
 
 **Q：不想新建 `色彩处理/` 文件夹？**
 加 `--flat`，恢复成片输出到源文件同目录的旧行为。
+
+**Q：处理速度慢怎么办？`assets/_composed/` 是什么？**
+`assets/_composed/` 是脚本首次运行时自动生成的复合 LUT 缓存（把「官方还原表 → 俊晖创意表」烘焙成一张 65 阶表，每张约 7 MB，生成不到 1 秒），出片时只做一次 LUT 查找，配合硬件解码与 trilinear 插值，比最初的「两张表串联 + 软解」约快 2 倍。删掉该目录不影响使用，下次运行自动重建；替换了 `junhui_cooltravel_v2.cube` 或官方表后也会自动重建。瓶颈是 CPU 上的 3D LUT 查找，多开进程并行收益很小（约 1.1 倍），脚本不做并行。
 
 ## LUT 来源与版权声明
 

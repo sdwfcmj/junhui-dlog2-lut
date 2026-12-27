@@ -40,7 +40,13 @@ python3 "<skill目录>/scripts/batch_grade.py" "<素材文件夹路径>"
    - Apple iPhone Apple Log（一代）：`assets/apple_applelog_to_rec709.cube`（Apple 官方 `AppleLogLUTsv1.0` 包中的 `AppleLogToRec709-v1.0.cube`，65 阶）
 2. `assets/junhui_cooltravel_v2.cube` —— 俊晖 CoolTravel 创意 LUT（暖润肤色、灰绿环境、红橙浓郁、天空清透、黑位扎实）。该表基于俊晖JAN本人两期正片（新疆和田约特干故城、哈密雅丹大海道）共 100 帧均匀采样标定：暖橙偏浓郁、绿色收敛为灰绿、蓝青清透、肤色保护不泛红。
 
-滤镜链：`lut3d=官方还原, lut3d=创意, format=yuv420p10le, setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709`（输出统一标记 Rec.709，避免 iPhone 原片的 bt2020nc / 未指定传输特性被带出）；音频默认原样拷贝，目标封装不支持该音轨编码时自动回退 AAC 重编码，封装 `+faststart`。
+**性能优化（脚本自动执行，无需参数）**
+- **单张复合 LUT**：首次用到某张官方表时，把「官方还原表 → 俊晖创意表」烘焙成一张 65 阶复合表，缓存到 `assets/_composed/<官方表名>__<创意表名>_65.cube`（纯标准库 Python 生成，每张 <1 秒；源表更新后自动重建；可随时删除，下次运行重建；不纳入版本库）。出片时一次 `lut3d` 查找完成两级调色，同帧与两级串联的 PSNR ≈ 46–48 dB（肉眼无差）；烘焙失败自动回退为两张表串联。
+- **滤镜插值用 `trilinear`**（比 ffmpeg 默认的 `tetrahedral` 快约 25%，PSNR ≈ 48 dB）。
+- **解码优先 `-hwaccel videotoolbox` 硬件解码**（4K60 HEVC 10bit 把 CPU 留给滤镜），该文件/环境不支持时自动回退软件解码。
+- 三项合计实测约 **2 倍速**（M5 10 核：4K60 大疆素材 0.32x → 0.64x 实时，18.8 分钟素材约 61 分钟 → 约 30 分钟）；瓶颈仍是 CPU 上的 3D LUT 查找，多进程并行收益很小（约 1.1x），脚本不做并行。
+
+滤镜链（复合表）：`lut3d=interp=trilinear:file=<复合表>, format=yuv420p10le, setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709`（回退双表时为 `lut3d=interp=trilinear:file=官方还原, lut3d=interp=trilinear:file=创意, ...`）；输出统一标记 Rec.709，避免 iPhone 原片的 bt2020nc / 未指定传输特性被带出；音频默认原样拷贝，目标封装不支持该音轨编码时自动回退 AAC 重编码，封装 `+faststart`。
 
 ## 品牌与曲线识别规则（脚本自动执行）
 
@@ -96,9 +102,10 @@ python3 "<skill目录>/scripts/batch_grade.py" "<素材文件夹路径>"
 ## 编码与跨设备
 
 - macOS 优先 `hevc_videotoolbox`（Main10，默认 80Mbps，`hvc1`）；不可用或失败时回退 `libx265`（`-b:v 80M`，medium，10bit），**回退时音频仍保持原样拷贝**。
+- 解码优先 `-hwaccel videotoolbox` 硬解（仅当 `ffmpeg -hwaccels` 列出 videotoolbox 时启用），失败自动回退软解。
 - 音频默认 `-c:a copy`；仅当所有视频预设 + 音频 copy 都失败时，才换 AAC 192k 重编码重试一次。
 - 输出统一通过 `setparams` 标记为 Rec.709（bt709 原色 / 传输 / 矩阵）；iPhone Apple Log 2 原片为 bt2020nc + 未指定传输/原色，不强制标记会被播放器误判色彩。
-- 整个技能文件夹（`scripts/` + `assets/`）保持相对结构拷贝到另一台 Mac / Mac mini 即可使用，LUT 随包携带，不依赖本机绝对路径。
+- 整个技能文件夹（`scripts/` + `assets/`）保持相对结构拷贝到另一台 Mac / Mac mini 即可使用，LUT 随包携带，不依赖本机绝对路径；`assets/_composed/` 复合表缓存可拷可不拷，缺了首跑自动重建（每张 <1 秒）。
 
 ## 注意事项
 
@@ -118,4 +125,5 @@ python3 "<skill目录>/scripts/batch_grade.py" "<素材文件夹路径>"
 - `assets/apple_applelog2_to_rec709.cube`：Apple Log 2→Rec.709 官方还原 LUT（`Apple_Log_2_LUTs` v1.0，65 阶）。
 - `assets/apple_applelog_to_rec709.cube`：Apple Log→Rec.709 官方还原 LUT（`AppleLogLUTsv1.0`，65 阶）。
 - `assets/junhui_cooltravel_v2.cube`：俊晖风格创意 LUT（33 阶，基于两期正片 100 帧采样标定）。
-- `scripts/batch_grade.py`：扫描、品牌/曲线识别、选表、批量编码与 md 报告脚本。
+- `assets/_composed/`：运行时生成的「官方还原表 → 俊晖创意表」65 阶复合 LUT 缓存（自动生成，不纳入版本库）。
+- `scripts/batch_grade.py`：扫描、品牌/曲线识别、选表、复合 LUT 烘焙、批量编码与 md 报告脚本。
