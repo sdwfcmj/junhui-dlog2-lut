@@ -2,11 +2,11 @@
 
 一个可给 AI Agent 使用的 **Skill**（WorkBuddy、Claude Code 等支持 `SKILL.md` 的应用通用），也是一套可独立运行的 `ffmpeg` 批处理脚本：
 
-把 **大疆 DJI Osmo Pocket 4P**（D-Log2 / D-Log）与 **影石 Insta360 Ace Pro 3**（I-Log）拍摄的 Log 素材，批量套上「对应官方还原 LUT → Rec.709」+「俊晖 CoolTravel v2 浓郁旅拍创意 LUT」，统一输出俊晖风格的成片。
+把 **大疆 DJI Osmo Pocket 4P**（D-Log2 / D-Log）、**影石 Insta360 Ace Pro 3**（I-Log）与 **Apple iPhone**（Apple Log 2 / Apple Log）拍摄的 Log 素材，批量套上「对应官方还原 LUT → Rec.709」+「俊晖 CoolTravel v2 浓郁旅拍创意 LUT」，统一输出俊晖风格的成片。
 
 ## 功能特性
 
-- **自动识别品牌与 Log 曲线**：先判大疆 / 影石，再判曲线（D-Log2 / D-Log / I-Log），选对应官方还原表；识别不出品牌、非 Log、机型无对应官方表的素材一律不乱套，全部列入报告并写明原因。
+- **自动识别品牌与 Log 曲线**：先判大疆 / 影石 / Apple，再判曲线（D-Log2 / D-Log / I-Log / Apple Log 2 / Apple Log），选对应官方还原表；识别不出品牌、非 Log、机型无对应官方表的素材一律不乱套，全部列入报告并写明原因。
 - **双 LUT 链路**：`lut3d=官方还原 → lut3d=俊晖 CoolTravel v2 → format=yuv420p10le`，不剪辑、不裁切、不变速。
 - **80Mbps 输出**：macOS 优先 `hevc_videotoolbox`（Main10，80Mbps，`hvc1`）硬编，失败自动回退 `libx265`（80Mbps，10bit）；音频默认原样拷贝。
 - **规范的输出目录**：在素材文件夹下新建 `色彩处理/`，成片命名为 `<原名>-junhuilut.<原扩展名>` 全部放进去；`--recursive` 时子目录在 `色彩处理/` 内按原相对路径镜像。
@@ -24,6 +24,8 @@ junhui-dlog2-lut/
     ├── dji_pocket4p_dlog2_to_rec709.cube      # 大疆 Pocket 4P D-Log2 → Rec.709 官方还原 LUT
     ├── dji_pocket4p_dlog_to_rec709.cube       # 大疆 Pocket 4P D-Log → Rec.709 官方还原 LUT
     ├── insta360_acepro3_ilog_to_rec709.cube   # 影石 Ace Pro 3 I-Log → Rec.709 官方还原 LUT（v2.0，65 阶）
+    ├── apple_applelog2_to_rec709.cube         # Apple Log 2 → Rec.709 官方还原 LUT（Apple_Log_2_LUTs v1.0，65 阶）
+    ├── apple_applelog_to_rec709.cube          # Apple Log → Rec.709 官方还原 LUT（AppleLogLUTsv1.0，65 阶）
     └── junhui_cooltravel_v2.cube              # 俊晖 CoolTravel v2 创意 LUT（自研）
 ```
 
@@ -89,7 +91,7 @@ python3 scripts/batch_grade.py "/素材文件夹" --recursive
 | `--flat` | 旧行为：成片输出到源文件同目录，不建 `色彩处理/`、不写 md 报告 |
 | `--encoder` | `auto`（默认，优先 `hevc_videotoolbox` 硬编，失败回退 `libx265`）/ `videotoolbox` / `libx265` |
 | `--bitrate` | 视频目标码率，默认 `80M`（80Mbps） |
-| `--curve` | `auto`（默认）/ `dlog2` / `dlog` / `ilog`，强制指定还原曲线 |
+| `--curve` | `auto`（默认）/ `dlog2` / `dlog` / `ilog` / `applelog2` / `applelog`，强制指定还原曲线 |
 
 ## 识别与选表规则
 
@@ -97,12 +99,16 @@ python3 scripts/batch_grade.py "/素材文件夹" --recursive
 | --- | --- | --- | --- |
 | 大疆 DJI | `com.dji.camera.CameraModel`、`encoder`、标签含 `dji` / `osmo` | D-Log2；D-Log（Pocket 4P 固件对两者都写 `D-Log`，`auto` 默认按 D-Log2 还原，老 D-Log 请加 `--curve dlog`） | `dji_pocket4p_dlog2_to_rec709.cube` / `dji_pocket4p_dlog_to_rec709.cube` |
 | 影石 Insta360 | 标签含 `insta360` / `ace pro` 等，或文件名特征 | Ace Pro 3 I-Log | `insta360_acepro3_ilog_to_rec709.cube` |
+| Apple iPhone | `com.apple.quicktime.make=Apple`、`model=iPhone ...`，或文件名含 `iphone` / `apple` | Apple Log 2（`moov` 内 `logs` 原子 = `com.apple.apple-wide-gamut.apple-log`）；Apple Log 一代（`com.apple.rec2020.apple-log` / 元数据 `com.apple.proapps.customgamma`） | `apple_applelog2_to_rec709.cube` / `apple_applelog_to_rec709.cube` |
+
+> Apple Log 2 与 Apple Log 一代的色域不同（Apple Wide Gamut vs BT.2020），两张官方表不可混用；脚本按文件内 `logs` 原子标识自动区分。iPhone 普通（非 Log）视频不会被处理。
 
 以下情况**不会处理**，并会在 `色彩处理说明.md` 的「未完成色彩处理的文件」中逐条列出原因：
 
 - 识别不到品牌或 Log 标记的素材
 - 大疆 D-Log M、非 Pocket 4P 的大疆机型
 - 影石其他机型（Ace Pro 2 / X5 等）的 I-Log，或识别不到机型的影石素材
+- Apple / iPhone 素材中未识别到 Apple Log / Apple Log 2 标识（可能为非 Log 视频，或元数据被转封装/重编码丢失）
 - 非 Log 的普通彩色素材
 
 ## 输出说明
@@ -115,6 +121,9 @@ python3 scripts/batch_grade.py "/素材文件夹" --recursive
 
 **Q：为什么大疆素材的 D-Log 按 D-Log2 还原？**
 Pocket 4P 固件对 D-Log 与 D-Log2 写入的 gamma 标签都是 `D-Log`，元数据无法区分。`auto` 默认按 D-Log2 处理；确认拍的是老 D-Log 时加 `--curve dlog`。
+
+**Q：iPhone 拍的 Log 视频怎么处理？**
+用 iPhone 自带相机拍 ProRes Log / HEVC Log（Apple Log 2，iPhone 17 Pro 及之后机型）或 Apple Log 一代的素材，脚本会读取 MOV 里的 `logs` 原子自动判定曲线，先套 Apple 官方 Rec.709 还原表，再套俊晖 CoolTravel v2。若文件被剪辑软件转码/转封装导致 `logs` 标识丢失，会被列入「待人工确认」，此时可用 `--curve applelog2` 或 `--curve applelog` 显式指定。
 
 **Q：我的影石素材没被处理？**
 目前仅配置了 Ace Pro 3 的官方还原表；其他影石机型或无法识别机型的素材会列入「未完成」。另外影石素材识别依赖元数据 / 文件名中的关键词，遇到未识别的情况可先 `--dry-run` 看判定原因。
@@ -129,6 +138,8 @@ Pocket 4P 固件对 D-Log 与 D-Log2 写入的 gamma 标签都是 `D-Log`，元�
 
 - `dji_pocket4p_dlog2_to_rec709.cube`、`dji_pocket4p_dlog_to_rec709.cube`：DJI 官方 Pocket 4P 还原 LUT，版权归 DJI 所有。
 - `insta360_acepro3_ilog_to_rec709.cube`：影石官方 Ace Pro 3 I-Log LUT 包 v2.0（2026-05-20）中的 `Rec709_BT1886_s65` 版本，版权归影石 Insta360 所有。
+- `apple_applelog2_to_rec709.cube`：Apple 官方 `Apple_Log_2_LUTs` 包（v1.0，2025-09-19）中的 `AppleLog2ToRec709-v1.0.cube`（65 阶），版权归 Apple 所有。
+- `apple_applelog_to_rec709.cube`：Apple 官方 `AppleLogLUTsv1.0` 包中的 `AppleLogToRec709-v1.0.cube`（65 阶），版权归 Apple 所有。
 - `junhui_cooltravel_v2.cube`：俊晖 CoolTravel v2 创意 LUT，基于俊晖 JAN 两期正片（新疆和田约特干故城、哈密雅丹大海道）100 帧采样标定，为本项目原创。
 
 官方还原 LUT 在此仅作 Log 素材色彩还原用途随技能分发，版权归各厂商所有；如厂商要求，请联系删除对应文件。

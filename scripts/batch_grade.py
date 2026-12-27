@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 批量把 Log 素材套双 LUT（官方还原 LUT + 俊晖 CoolTravel 创意 LUT）：
-  1) 自动判定品牌与 Log 曲线（大疆 DJI Osmo Pocket 4P：D-Log2 / D-Log；影石 Insta360 Ace Pro 3：I-Log）
+  1) 自动判定品牌与 Log 曲线（大疆 DJI Osmo Pocket 4P：D-Log2 / D-Log；影石 Insta360 Ace Pro 3：I-Log；Apple iPhone：Apple Log 2 / Apple Log）
   2) 先套对应官方还原 LUT 转 Rec.709，再套俊晖 CoolTravel 创意 LUT（浓郁旅拍风格）
 
 默认输出到素材文件夹下的「色彩处理」子文件夹，文件名追加后缀（默认 -junhuilut），
@@ -41,6 +41,20 @@ INSTA360_REC_LUTS = {
 INSTA360_LUT_LABELS = {
     "acepro3": "Insta360 Ace Pro 3 I-Log→Rec.709(BT.1886) 官方 LUT",
 }
+# Apple iPhone 官方还原表：曲线标识 -> cube（Apple Log 2 用 Apple Wide Gamut 色域，Apple Log 一代用 BT.2020 色域，两张表不可混用）
+APPLE_REC_LUTS = {
+    "applelog2": ASSETS / "apple_applelog2_to_rec709.cube",
+    "applelog": ASSETS / "apple_applelog_to_rec709.cube",
+}
+APPLE_LUT_LABELS = {
+    "applelog2": "Apple Log 2→Rec.709 官方 LUT（Apple_Log_2_LUTs v1.0）",
+    "applelog": "Apple Log→Rec.709 官方 LUT（AppleLogLUTsv1.0）",
+}
+# iPhone Apple Log 文件在视频轨 stsd 的 `logs` 子原子 / QuickTime 元数据里写入的标识串
+APPLE_LOG_MARKERS = [
+    (b"com.apple.apple-wide-gamut.apple-log", "applelog2"),
+    (b"com.apple.rec2020.apple-log", "applelog"),
+]
 
 # Pocket 4P 写入的 D-Log 标签不区分老 D-Log 与 D-Log2（固件都写 "D-Log"），
 # auto 模式下按此默认曲线还原；若素材实为另一曲线，用 --curve 显式指定。
@@ -50,6 +64,7 @@ DJI_DEFAULT_CURVE = "dlog2"
 POCKET4P_RE = re.compile(r"pocket\s*4p|osmo\s*pocket\s*4p|PP-041", re.I)
 DJI_RE = re.compile(r"dji|osmo|PP-041", re.I)
 INSTA360_RE = re.compile(r"insta360|影石|ace\s*pro|acepro|go\s*ultra|goultra|luna\s*(ultra|pro)", re.I)
+APPLE_RE = re.compile(r"com\.apple\.quicktime|iphone|ipad|apple\s*log|applelog|apple-wide-gamut", re.I)
 INSTA360_LOG_RE = re.compile(r"i[-_ ]?log", re.I)
 # 影石机型识别：(正则, 显示名, 内部 key)。key 为空表示当前未配置官方还原表
 INSTA360_MODELS = [
@@ -106,19 +121,27 @@ def probe_tags(path: Path):
 
 
 def detect_brand(tags: dict, blob: str, filename: str):
-    """返回 (brand, source)。brand: DJI / Insta360 / 未知。"""
+    """返回 (brand, source)。brand: DJI / Insta360 / Apple / 未知。"""
     cam_model = tags.get("com.dji.camera.CameraModel", "")
     encoder = tags.get("encoder", "")
     if cam_model or POCKET4P_RE.search(encoder) or DJI_RE.search(blob):
         return "DJI", "元数据"
     if INSTA360_RE.search(blob):
         return "Insta360", "元数据"
+    # Apple：QuickTime 元数据 com.apple.quicktime.make=Apple / model=iPhone ... 或 Apple Log 标识
+    make = tags.get("com.apple.quicktime.make", "")
+    model = tags.get("com.apple.quicktime.model", "")
+    if make.lower() == "apple" or "iphone" in model.lower() or "ipad" in model.lower() \
+            or "apple-log" in blob.lower() or "apple-wide-gamut" in blob.lower():
+        return "Apple", "元数据"
     # 元数据无品牌信息时，用文件名 / 扩展名兜底
     low = filename.lower()
     if INSTA360_RE.search(filename) or low.endswith((".insv", ".insp")):
         return "Insta360", "文件名"
     if DJI_RE.search(filename):
         return "DJI", "文件名"
+    if "iphone" in low or "apple" in low:
+        return "Apple", "文件名"
     return "未知", ""
 
 
@@ -202,15 +225,95 @@ def classify_insta360(blob: str, filename: str, override: str) -> Decision:
                     reason=f"影石 {model} I-Log：当前仅配置 Ace Pro 3 官方还原表，未备该机型官方 LUT，未处理")
 
 
-def classify(tags: dict, blob: str, filename: str, override: str = "auto") -> Decision:
+def scan_apple_log_marker(path: Path) -> str:
+    """读取 MOV/MP4 的 moov 顶层原子，查找 Apple Log 标识串。
+
+    iPhone 的 Apple Log 曲线标识不在 ffprobe 可见的 tag 里，而是写在视频轨
+    stsd 的 `logs` 子原子中：Apple Log 2 为 `com.apple.apple-wide-gamut.apple-log`，
+    Apple Log 一代为 `com.apple.rec2020.apple-log`。返回 "applelog2" / "applelog" / ""。
+    """
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            pos = 0
+            while pos + 8 <= size:
+                f.seek(pos)
+                hdr = f.read(16)
+                if len(hdr) < 8:
+                    break
+                asize = int.from_bytes(hdr[0:4], "big")
+                atype = hdr[4:8]
+                hdr_len = 8
+                if asize == 1:
+                    if len(hdr) < 16:
+                        break
+                    asize = int.from_bytes(hdr[8:16], "big")
+                    hdr_len = 16
+                elif asize == 0:
+                    asize = size - pos
+                if asize < hdr_len:
+                    break
+                if atype == b"moov":
+                    remaining = asize - hdr_len
+                    overlap = 64
+                    tail = b""
+                    while remaining > 0:
+                        chunk = f.read(min(4 * 1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        buf = tail + chunk
+                        for marker, curve in APPLE_LOG_MARKERS:
+                            if marker in buf:
+                                return curve
+                        tail = buf[-overlap:]
+                    return ""
+                pos += asize
+    except OSError:
+        pass
+    return ""
+
+
+def classify_apple(tags: dict, apple_marker: str, filename: str, override: str) -> Decision:
+    model = (tags.get("com.apple.quicktime.model") or "iPhone").strip()
+    curve = apple_marker
+    # 兜底：QuickTime 元数据（如 com.apple.proapps.customgamma）里若直接带 Apple Log 标识
+    if not curve:
+        low_blob = " ".join(f"{k}={v}" for k, v in tags.items()).lower()
+        if "apple-wide-gamut.apple-log" in low_blob or "applelog2" in low_blob or "apple-log2" in low_blob:
+            curve = "applelog2"
+        elif "rec2020.apple-log" in low_blob or "apple-log" in low_blob or "applelog" in low_blob:
+            curve = "applelog"
+    if override in ("applelog2", "applelog"):
+        curve, source = override, "命令行 --curve 指定"
+    else:
+        source = "文件内 Apple Log 标识（logs 原子 / 元数据）" if curve else ""
+
+    if not curve:
+        return Decision("uncertain", "Apple", model, "",
+                        reason="Apple / iPhone 素材但未识别到 Apple Log / Apple Log 2 标识（可能为非 Log 视频，或元数据被转封装/重编码丢失），未处理")
+
+    lut = APPLE_REC_LUTS.get(curve)
+    if lut is None or not lut.exists():
+        return Decision("uncertain", "Apple", model, curve,
+                        reason=f"Apple {curve}：缺少官方还原表 assets/{lut.name if lut else ''}，未处理")
+    label = APPLE_LUT_LABELS[curve]
+    curve_disp = "Apple Log 2" if curve == "applelog2" else "Apple Log"
+    return Decision("processed", "Apple", model, curve_disp, lut, label,
+                    f"{source}，判定为 {curve_disp}，套用 {label}")
+
+
+def classify(tags: dict, blob: str, filename: str, override: str = "auto", apple_marker: str = "") -> Decision:
     brand, source = detect_brand(tags, blob, filename)
     if brand == "DJI":
         d = classify_dji(tags, override)
     elif brand == "Insta360":
         d = classify_insta360(blob, filename, override)
+    elif brand == "Apple":
+        d = classify_apple(tags, apple_marker, filename, override)
     else:
         return Decision("uncertain", "未知", "", "",
-                        reason="无法识别品牌（大疆 / 影石）及 Log 曲线，未处理")
+                        reason="无法识别品牌（大疆 / 影石 / Apple）及 Log 曲线，未处理")
     if source == "文件名":
         d.reason += "（品牌按文件名判定）"
     return d
@@ -225,10 +328,13 @@ def ffmpeg_esc_path(p: Path) -> str:
 
 
 def build_vf(rec_lut: Path) -> str:
+    # 末尾 setparams 把输出统一标记为 Rec.709：iPhone Apple Log 2 原片的 colr 原子是
+    # bt2020nc + 未指定传输/原色，若原样带出会被播放器误判；DJI / 影石原片本就 Rec.709，无副作用。
     return (
         f"lut3d=file='{ffmpeg_esc_path(rec_lut)}',"
         f"lut3d=file='{ffmpeg_esc_path(JUNHUI_LUT)}',"
-        f"format=yuv420p10le"
+        f"format=yuv420p10le,"
+        f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
 
 
@@ -303,12 +409,13 @@ def build_report_md(folder: Path, out_root: Path, args, report: dict, elapsed: f
     lines.append("")
     lines.append("## 处理链路")
     lines.append("")
-    lines.append("1. 读取素材元数据（合并容器级 format 标签与视频流级 stream 标签，format 优先），判定品牌：大疆 DJI / 影石 Insta360。")
-    lines.append("2. 判定 Log 曲线：大疆看 `com.dji.camera.ColorGammaSxS`（D-Log2 / D-Log / D-Log M）；影石看 I-Log 标记与机型。")
+    lines.append("1. 读取素材元数据（合并容器级 format 标签与视频流级 stream 标签，format 优先），判定品牌：大疆 DJI / 影石 Insta360 / Apple iPhone。")
+    lines.append("2. 判定 Log 曲线：大疆看 `com.dji.camera.ColorGammaSxS`（D-Log2 / D-Log / D-Log M）；影石看 I-Log 标记与机型；Apple 解析 MOV `moov` 中视频轨 `logs` 原子（Apple Log 2：`com.apple.apple-wide-gamut.apple-log`；Apple Log：`com.apple.rec2020.apple-log`）。")
     lines.append("3. 按品牌 + 机型 + 曲线套用对应官方还原 LUT，把 Log 转为 Rec.709。")
     lines.append("4. 再套俊晖 CoolTravel v2 创意 LUT（`assets/junhui_cooltravel_v2.cube`）。")
     lines.append(
         f"5. 编码输出：HEVC Main10 / yuv420p10le，目标码率 {args.bitrate}bps；"
+        "输出统一标记 Rec.709（bt709 原色/传输/矩阵）；"
         "音频优先原样拷贝，封装不支持时回退 AAC 192k；封装 `+faststart`。"
     )
     lines.append("")
@@ -322,6 +429,15 @@ def build_report_md(folder: Path, out_root: Path, args, report: dict, elapsed: f
         f"| `assets/{insta_lut.name}` | 影石 Ace Pro 3 I-Log→Rec.709(BT.1886) 官方还原表（v2.0，65 阶） | "
         f"{'已内置' if insta_lut.exists() else '**未配置**（影石素材将全部列入未完成）'} |"
     )
+    for key, label in (
+        ("applelog2", "Apple Log 2→Rec.709 官方还原表（Apple_Log_2_LUTs v1.0，65 阶）"),
+        ("applelog", "Apple Log→Rec.709 官方还原表（AppleLogLUTsv1.0，65 阶）"),
+    ):
+        lut = APPLE_REC_LUTS[key]
+        lines.append(
+            f"| `assets/{lut.name}` | {label} | "
+            f"{'已内置' if lut.exists() else '**未配置**（对应 Apple 素材将列入未完成）'} |"
+        )
     lines.append("| `assets/junhui_cooltravel_v2.cube` | 俊晖 CoolTravel v2 创意 LUT（所有成片共用） | 已内置 |")
     lines.append("")
     lines.append("## 结果汇总")
@@ -387,7 +503,7 @@ def build_report_md(folder: Path, out_root: Path, args, report: dict, elapsed: f
 
 
 def main():
-    ap = argparse.ArgumentParser(description="批量套俊晖风格双 LUT（大疆 Pocket 4P D-Log2/D-Log + 影石 Ace Pro 3 I-Log）")
+    ap = argparse.ArgumentParser(description="批量套俊晖风格双 LUT（大疆 Pocket 4P D-Log2/D-Log + 影石 Ace Pro 3 I-Log + Apple iPhone Apple Log 2/Apple Log）")
     ap.add_argument("folder", help="素材所在文件夹")
     ap.add_argument("--suffix", default=DEFAULT_SUFFIX, help="输出文件名后缀，默认 -junhuilut")
     ap.add_argument("--recursive", action="store_true", help="递归子文件夹（成片在「色彩处理」内按相对路径镜像）")
@@ -396,8 +512,8 @@ def main():
     ap.add_argument("--flat", action="store_true", help="旧行为：成片输出到源文件同目录，不建「色彩处理」文件夹、不写 md 报告")
     ap.add_argument("--encoder", choices=["auto", "videotoolbox", "libx265"], default="auto")
     ap.add_argument("--bitrate", default=DEFAULT_BITRATE, help="视频目标码率，默认 80M（即 80Mbps）")
-    ap.add_argument("--curve", choices=["auto", "dlog2", "dlog", "ilog"], default="auto",
-                    help="强制指定还原曲线；auto 按机内标签（大疆 4P 的 D-Log 标签默认 dlog2）")
+    ap.add_argument("--curve", choices=["auto", "dlog2", "dlog", "ilog", "applelog2", "applelog"], default="auto",
+                    help="强制指定还原曲线；auto 按机内标签/文件内标识（大疆 4P 的 D-Log 标签默认 dlog2）")
     args = ap.parse_args()
 
     folder = Path(args.folder).expanduser().resolve()
@@ -454,7 +570,11 @@ def main():
             # 合并容器级与视频流级标签：format 优先，stream 补充缺失键
             tags = {**st_tags, **fmt_tags}
             blob = " ".join(f"{k}={v}" for k, v in tags.items())
-            d = classify(tags, blob, src.name, args.curve)
+            # Apple 素材：再解析 MOV moov 里的 `logs` 原子（ffprobe 不暴露），判定 Apple Log 2 / Apple Log
+            apple_marker = ""
+            if APPLE_RE.search(blob) or "iphone" in src.name.lower() or "apple" in src.name.lower():
+                apple_marker = scan_apple_log_marker(src)
+            d = classify(tags, blob, src.name, args.curve, apple_marker)
         except Exception as e:
             report["uncertain"].append({"src": rel_s, "brand_model": "未知",
                                         "reason": f"探测失败: {e}"})
