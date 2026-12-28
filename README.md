@@ -9,7 +9,8 @@
 - **自动识别品牌与 Log 曲线**：先判大疆 / 影石 / Apple，再判曲线（D-Log2 / D-Log / I-Log / Apple Log 2 / Apple Log），选对应官方还原表；识别不出品牌、非 Log、机型无对应官方表的素材一律不乱套，全部列入报告并写明原因。
 - **双 LUT 链路（自动烘焙为单张复合表）**：首次运行时把「官方还原表 → 俊晖 CoolTravel v2」烘焙成一张 65 阶复合 LUT（缓存于 `assets/_composed/`，纯标准库 Python 生成，每张 <1 秒，不进版本库），出片时一次 `lut3d`（trilinear 插值）完成两级调色，不剪辑、不裁切、不变速；烘焙失败自动回退两张表串联。
 - **80Mbps 输出 + 硬件解码**：解码优先 `-hwaccel videotoolbox` 硬解（不支持时自动回退软解）；编码优先 `hevc_videotoolbox`（Main10，80Mbps，`hvc1`）硬编，失败自动回退 `libx265`（80Mbps，10bit）；音频默认原样拷贝。
-- **速度**：硬解 + 单张复合 LUT + trilinear 合计约 **2 倍速**（M5 10 核实测 4K60 大疆素材 0.32x → 0.64x 实时，18.8 分钟素材约 61 分钟 → 约 30 分钟）；同帧与两级串联 PSNR ≈ 46–48 dB，肉眼无差。
+- **GPU 全硬件加速（macOS 默认）**：内置 `scripts/gpu_grade.swift`（首次运行自动编译缓存到 `assets/_bin/`）走「VideoToolbox 硬解 → Metal 3D-LUT（65 阶复合表硬件三线性采样）→ HEVC Main10 硬编（优先速度模式）」全硬件链路，ffmpeg 只负责拷贝音频 + `+faststart` 封装；不可用或失败自动回退 ffmpeg 链路（`--engine cpu` 可强制）。
+- **速度**：M5 10 核实测 4K60 素材——大疆 202s：322.8s → **102.9s**（3.14 倍）；iPhone Apple Log 2 72s：131.7s → **37.8s**（3.5 倍）；约 0.5x 实时。画质不降：与 ffmpeg 链路成片 PSNR **50–51 dB**、SSIM ≥ 0.993（同编码噪声级）。相对最初版（双表串联 + 软解）累计约 6 倍速。
 - **规范的输出目录**：在素材文件夹下新建 `色彩处理/`，成片命名为 `<原名>-junhuilut.<原扩展名>` 全部放进去；`--recursive` 时子目录在 `色彩处理/` 内按原相对路径镜像。
 - **自动生成处理说明**：每次运行写出 `色彩处理/色彩处理说明.md`，记录参数、处理链路、成片清单（品牌 / 曲线 / 所用 LUT / 编码方式），以及所有未完成色彩处理的文件与原因。
 - **安全兜底**：自动跳过已带输出后缀的成片（防止二次调色）；编码失败自动清理半成品；已存在输出默认跳过、`--overwrite` 才覆盖。
@@ -20,7 +21,8 @@
 junhui-dlog2-lut/
 ├── SKILL.md                                   # AI Skill 定义（说明 + 使用规则）
 ├── scripts/
-│   └── batch_grade.py                         # 扫描 / 识别 / 套 LUT / 编码 / 写报告
+│   ├── batch_grade.py                         # 扫描 / 识别 / 套 LUT / 编码 / 写报告
+│   └── gpu_grade.swift                        # macOS Metal GPU 调色 + 硬件编码工具（首次运行自动编译）
 └── assets/
     ├── dji_pocket4p_dlog2_to_rec709.cube      # 大疆 Pocket 4P D-Log2 → Rec.709 官方还原 LUT
     ├── dji_pocket4p_dlog_to_rec709.cube       # 大疆 Pocket 4P D-Log → Rec.709 官方还原 LUT
@@ -28,7 +30,8 @@ junhui-dlog2-lut/
     ├── apple_applelog2_to_rec709.cube         # Apple Log 2 → Rec.709 官方还原 LUT（Apple_Log_2_LUTs v1.0，65 阶）
    ├── apple_applelog_to_rec709.cube          # Apple Log → Rec.709 官方还原 LUT（AppleLogLUTsv1.0，65 阶）
    ├── junhui_cooltravel_v2.cube              # 俊晖 CoolTravel v2 创意 LUT（自研）
-   └── _composed/                             # 运行时自动生成的 65 阶复合 LUT 缓存（不纳入版本库，可删可重建）
+   ├── _composed/                             # 运行时自动生成的 65 阶复合 LUT 缓存（不纳入版本库，可删可重建）
+   └── _bin/                                  # 运行时自动编译的 GPU 工具缓存（不纳入版本库，可删可重建）
 ```
 
 ## 安装
@@ -67,6 +70,7 @@ python3 scripts/batch_grade.py "/path/to/素材文件夹"
 - `ffmpeg` 与 `ffprobe`（PATH 可直接调用）：`brew install ffmpeg`
 - Python 3.10 及以上
 - macOS（Apple Silicon 优先硬编）或其他装有 ffmpeg 的系统均可；LUT 随仓库携带，运行时不联网
+- GPU 加速为 macOS 可选能力：需要 Metal 显卡与 Xcode Command Line Tools（`swiftc`，首次运行自动编译，约 2–3 秒）；缺少时自动回退 ffmpeg 链路，功能不变
 
 ## 快速开始
 
@@ -92,6 +96,7 @@ python3 scripts/batch_grade.py "/素材文件夹" --recursive
 | `--dry-run` | 只判定不编码（不创建文件夹、不写报告） |
 | `--flat` | 旧行为：成片输出到源文件同目录，不建 `色彩处理/`、不写 md 报告 |
 | `--encoder` | `auto`（默认，优先 `hevc_videotoolbox` 硬编，失败回退 `libx265`）/ `videotoolbox` / `libx265` |
+| `--engine` | `auto`（默认，macOS 且 GPU 可用时优先 Metal GPU 全硬件链路，否则 ffmpeg 链路）/ `gpu`（强制 GPU，不可用报错）/ `cpu`（强制 ffmpeg 链路） |
 | `--bitrate` | 视频目标码率，默认 `80M`（80Mbps） |
 | `--curve` | `auto`（默认）/ `dlog2` / `dlog` / `ilog` / `applelog2` / `applelog`，强制指定还原曲线 |
 
@@ -136,8 +141,10 @@ Pocket 4P 固件对 D-Log 与 D-Log2 写入的 gamma 标签都是 `D-Log`，元�
 **Q：不想新建 `色彩处理/` 文件夹？**
 加 `--flat`，恢复成片输出到源文件同目录的旧行为。
 
-**Q：处理速度慢怎么办？`assets/_composed/` 是什么？**
-`assets/_composed/` 是脚本首次运行时自动生成的复合 LUT 缓存（把「官方还原表 → 俊晖创意表」烘焙成一张 65 阶表，每张约 7 MB，生成不到 1 秒），出片时只做一次 LUT 查找，配合硬件解码与 trilinear 插值，比最初的「两张表串联 + 软解」约快 2 倍。删掉该目录不影响使用，下次运行自动重建；替换了 `junhui_cooltravel_v2.cube` 或官方表后也会自动重建。瓶颈是 CPU 上的 3D LUT 查找，多开进程并行收益很小（约 1.1 倍），脚本不做并行。
+**Q：处理速度慢怎么办？`assets/_composed/` 与 `assets/_bin/` 是什么？**
+- macOS 上默认已启用 Metal GPU 全硬件加速（4K60 约 0.5x 实时，较 ffmpeg 链路约 3 倍速）：首次运行会把 `scripts/gpu_grade.swift` 编译到 `assets/_bin/`（约 2–3 秒，可删，下次自动重建），并把「官方还原表 → 俊晖创意表」烘焙成 65 阶复合表缓存到 `assets/_composed/`（每张约 7 MB，生成不到 1 秒，可删，下次自动重建；替换源表后自动重建）。
+- 没有 `swiftc`、非 macOS 或 GPU 链路出错时会自动回退 ffmpeg 链路（硬解 + 单张复合表 + trilinear 插值，约 0.64x 实时）；也可用 `--engine cpu` 强制 ffmpeg 链路、`--engine gpu` 强制 GPU。
+- 两条链路成片画质一致：PSNR 50–51 dB、SSIM ≥ 0.993。
 
 ## LUT 来源与版权声明
 

@@ -1,6 +1,6 @@
 ---
 name: junhui-dlog2-lut
-description: 批量把大疆 DJI Osmo Pocket 4P（D-Log2 / D-Log）、影石 Insta360 Ace Pro 3（I-Log）与 Apple iPhone（Apple Log 2 / Apple Log）的 Log 视频素材套「对应官方→Rec.709 还原 LUT + 俊晖 CoolTravel 浓郁旅拍创意 LUT」双 LUT 调色。当用户给出一个素材文件夹，要求把里面的 Log 视频统一调成俊晖风格、批量出片时使用：脚本自动判定品牌与 Log 曲线并选对应官方还原表，码率 80Mbps，成片输出到素材文件夹下新建的「色彩处理」子文件夹（文件名加 -junhuilut 后缀），并在「色彩处理/色彩处理说明.md」写明完整处理过程及所有未完成色彩处理的文件与原因。适用于 macOS 本机与 Mac mini 等其他 Mac 设备。
+description: 批量把大疆 DJI Osmo Pocket 4P（D-Log2 / D-Log）、影石 Insta360 Ace Pro 3（I-Log）与 Apple iPhone（Apple Log 2 / Apple Log）的 Log 视频素材套「对应官方→Rec.709 还原 LUT + 俊晖 CoolTravel 浓郁旅拍创意 LUT」双 LUT 调色。当用户给出一个素材文件夹，要求把里面的 Log 视频统一调成俊晖风格、批量出片时使用：脚本自动判定品牌与 Log 曲线并选对应官方还原表，码率 80Mbps，成片输出到素材文件夹下新建的「色彩处理」子文件夹（文件名加 -junhuilut 后缀），并在「色彩处理/色彩处理说明.md」写明完整处理过程及所有未完成色彩处理的文件与原因。适用于 macOS 本机与 Mac mini 等其他 Mac 设备（macOS 上自动启用 Metal GPU 全硬件加速，较纯 ffmpeg 链路约 3 倍速，画质不变）。
 ---
 
 # 俊晖风格双 LUT 批量调色（大疆 D-Log2 / D-Log + 影石 I-Log + Apple iPhone Apple Log 2 / Apple Log）
@@ -11,6 +11,7 @@ description: 批量把大疆 DJI Osmo Pocket 4P（D-Log2 / D-Log）、影石 Ins
 - 素材为相机直出的 Log 片段（大疆 Osmo Pocket 4P：D-Log2 / D-Log；影石 Ace Pro 3：I-Log；Apple iPhone：Apple Log 2 / Apple Log），含品牌自定义元数据 tag 或 Apple Log 文件内标识。
 - 官方还原表与创意 LUT 均已随包携带在 `assets/` 下（含影石 Ace Pro 3 与 Apple Log 2 / Apple Log 的官方表），无需联网下载。
 - 若 `assets/insta360_acepro3_ilog_to_rec709.cube` 被人为移除，脚本不会报错退出，而是把影石素材全部列入「待人工确认（缺少官方还原表）」，大疆素材照常处理。
+- 加速（可选，自动启用）：macOS 上若装有 Xcode Command Line Tools（`swiftc`）且 Metal 可用，脚本首次运行会自动把内置 `scripts/gpu_grade.swift` 编译到 `assets/_bin/`（约 2–3 秒，缓存，不入版本库），出片走 GPU 全硬件链路；没有 `swiftc`、非 macOS 或任一步失败时自动回退 ffmpeg 链路，功能不受影响。
 
 ## 快速开始
 
@@ -25,6 +26,7 @@ python3 "<skill目录>/scripts/batch_grade.py" "<素材文件夹路径>"
 - 覆盖已存在的输出：追加 `--overwrite`。
 - 强制指定还原曲线：追加 `--curve dlog2` / `--curve dlog`（大疆）、`--curve ilog`（影石）或 `--curve applelog2` / `--curve applelog`（Apple），默认 `auto`。
 - 旧版行为（成片放源文件同目录、不建「色彩处理」、不写 md）：追加 `--flat`。
+- 指定出片引擎：`--engine auto`（默认，macOS 且 GPU 可用时优先 GPU）/ `--engine gpu`（强制 GPU，不可用报错）/ `--engine cpu`（强制 ffmpeg 链路）。
 
 脚本路径以本技能实际目录为准；可在技能根目录用 `./scripts/batch_grade.py` 调用。
 
@@ -41,12 +43,14 @@ python3 "<skill目录>/scripts/batch_grade.py" "<素材文件夹路径>"
 2. `assets/junhui_cooltravel_v2.cube` —— 俊晖 CoolTravel 创意 LUT（暖润肤色、灰绿环境、红橙浓郁、天空清透、黑位扎实）。该表基于俊晖JAN本人两期正片（新疆和田约特干故城、哈密雅丹大海道）共 100 帧均匀采样标定：暖橙偏浓郁、绿色收敛为灰绿、蓝青清透、肤色保护不泛红。
 
 **性能优化（脚本自动执行，无需参数）**
-- **单张复合 LUT**：首次用到某张官方表时，把「官方还原表 → 俊晖创意表」烘焙成一张 65 阶复合表，缓存到 `assets/_composed/<官方表名>__<创意表名>_65.cube`（纯标准库 Python 生成，每张 <1 秒；源表更新后自动重建；可随时删除，下次运行重建；不纳入版本库）。出片时一次 `lut3d` 查找完成两级调色，同帧与两级串联的 PSNR ≈ 46–48 dB（肉眼无差）；烘焙失败自动回退为两张表串联。
-- **滤镜插值用 `trilinear`**（比 ffmpeg 默认的 `tetrahedral` 快约 25%，PSNR ≈ 48 dB）。
-- **解码优先 `-hwaccel videotoolbox` 硬件解码**（4K60 HEVC 10bit 把 CPU 留给滤镜），该文件/环境不支持时自动回退软件解码。
-- 三项合计实测约 **2 倍速**（M5 10 核：4K60 大疆素材 0.32x → 0.64x 实时，18.8 分钟素材约 61 分钟 → 约 30 分钟）；瓶颈仍是 CPU 上的 3D LUT 查找，多进程并行收益很小（约 1.1x），脚本不做并行。
+- **GPU 全硬件链路（macOS 默认，`--engine auto`）**：内置 `scripts/gpu_grade.swift`（首次运行自动编译缓存到 `assets/_bin/`，不入版本库）走「VideoToolbox 硬件解码 → Metal 计算着色器对 65 阶复合 LUT 做硬件三线性采样（BT.709 limited range 10bit 精确换算）→ HEVC Main10 硬件编码（优先速度模式，画质与默认模式 PSNR 差 <0.4 dB）」全硬件链路，再由 ffmpeg 原样拷贝音频、写入 bt709 标记并 `+faststart` 封装。滤镜计算在 GPU 上几乎不耗时，瓶颈只剩硬件编码器；**4K60 约 0.5x 实时，较 ffmpeg 链路约 3 倍速**。成片与 ffmpeg 链路成片 PSNR ≈ 50–51 dB、SSIM ≥ 0.993（同编码噪声级，画质不降）。GPU 不可用或任一步失败自动回退下方 ffmpeg 链路。
+- **单张复合 LUT**：首次用到某张官方表时，把「官方还原表 → 俊晖创意表」烘焙成一张 65 阶复合表，缓存到 `assets/_composed/<官方表名>__<创意表名>_65.cube`（纯标准库 Python 生成，每张 <1 秒；源表更新后自动重建；可随时删除，下次运行重建；不纳入版本库）。GPU 与 ffmpeg 两条链路都直接吃这张复合表；烘焙失败自动回退为两张表串联。
+- **ffmpeg 链路保留的优化**（回退 / 非 macOS / `--engine cpu`）：`lut3d` 用 `trilinear` 插值（比默认 `tetrahedral` 快约 25%，PSNR ≈ 48 dB）；解码优先 `-hwaccel videotoolbox` 硬解；编码优先 `hevc_videotoolbox` 硬编。三项合计约 2 倍速（4K60 大疆素材 0.32x → 0.64x 实时）。
+- **实测对比（M5 10 核）**：大疆 Pocket 4P 4K60 202s 素材 322.8s → **102.9s**（3.14 倍，PSNR 50.26 dB / SSIM 0.9931）；iPhone Apple Log 2 4K60 72s 素材 131.7s → **37.8s**（3.5 倍，PSNR 51.06 dB / SSIM 0.9966）。相对最初版（双表串联 + 软解）累计约 6 倍速。
 
-滤镜链（复合表）：`lut3d=interp=trilinear:file=<复合表>, format=yuv420p10le, setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709`（回退双表时为 `lut3d=interp=trilinear:file=官方还原, lut3d=interp=trilinear:file=创意, ...`）；输出统一标记 Rec.709，避免 iPhone 原片的 bt2020nc / 未指定传输特性被带出；音频默认原样拷贝，目标封装不支持该音轨编码时自动回退 AAC 重编码，封装 `+faststart`。
+GPU 链路不经过 ffmpeg 滤镜：输入 10bit 双平面像素缓冲直接由 Metal 计算着色器读 Y/UV 平面 → 按 BT.709 limited range 转 RGB → 3D LUT 纹理线性采样 → 转回 10bit YUV（2×2 像素共享一个色度样本并取平均）→ 写入输出像素缓冲交硬件编码器；视频轨编码完成后由 ffmpeg 仅做 `-c copy` 封装（音频原样拷贝、容器元数据取自原片、`+faststart`）。
+
+ffmpeg 链路滤镜链（复合表）：`lut3d=interp=trilinear:file=<复合表>, format=yuv420p10le, setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709`（回退双表时为 `lut3d=interp=trilinear:file=官方还原, lut3d=interp=trilinear:file=创意, ...`）；输出统一标记 Rec.709，避免 iPhone 原片的 bt2020nc / 未指定传输特性被带出；音频默认原样拷贝，目标封装不支持该音轨编码时自动回退 AAC 重编码，封装 `+faststart`。
 
 ## 品牌与曲线识别规则（脚本自动执行）
 
@@ -87,6 +91,7 @@ python3 "<skill目录>/scripts/batch_grade.py" "<素材文件夹路径>"
 | `--dry-run` | 只判定不编码（不创建「色彩处理」文件夹、不写报告） |
 | `--flat` | 旧行为：成片输出到源文件同目录，不建「色彩处理」、不写 md 报告 |
 | `--encoder` | `auto`（默认，macOS 优先硬编，失败回退软编）/ `videotoolbox` / `libx265` |
+| `--engine` | `auto`（默认，macOS 且 GPU 可用时优先 Metal GPU 全硬件链路，否则 ffmpeg 链路）/ `gpu`（强制 GPU，不可用报错）/ `cpu`（强制 ffmpeg 链路） |
 | `--bitrate` | 视频目标码率，默认 `80M`（即 80Mbps） |
 | `--curve` | `auto`（默认）/ `dlog2` / `dlog` / `ilog` / `applelog2` / `applelog`，强制指定还原曲线 |
 
@@ -101,7 +106,8 @@ python3 "<skill目录>/scripts/batch_grade.py" "<素材文件夹路径>"
 
 ## 编码与跨设备
 
-- macOS 优先 `hevc_videotoolbox`（Main10，默认 80Mbps，`hvc1`）；不可用或失败时回退 `libx265`（`-b:v 80M`，medium，10bit），**回退时音频仍保持原样拷贝**。
+- macOS 默认走 GPU 链路（需 Metal GPU + `swiftc`；二进制缓存于 `assets/_bin/gpu_grade`，源码更新后自动重编译）：VideoToolbox 硬解 → Metal 3D-LUT → AVAssetWriter `HEVC Main10` 硬编（80Mbps，`hvc1`，bt709 标记，优先速度模式）→ ffmpeg `-c copy` 拷贝音频并 `+faststart` 封装。`--engine cpu`、`--encoder libx265`、非 macOS 或无 `swiftc` 时走下方 ffmpeg 链路。
+- ffmpeg 链路：macOS 优先 `hevc_videotoolbox`（Main10，默认 80Mbps，`hvc1`）；不可用或失败时回退 `libx265`（`-b:v 80M`，medium，10bit），**回退时音频仍保持原样拷贝**。
 - 解码优先 `-hwaccel videotoolbox` 硬解（仅当 `ffmpeg -hwaccels` 列出 videotoolbox 时启用），失败自动回退软解。
 - 音频默认 `-c:a copy`；仅当所有视频预设 + 音频 copy 都失败时，才换 AAC 192k 重编码重试一次。
 - 输出统一通过 `setparams` 标记为 Rec.709（bt709 原色 / 传输 / 矩阵）；iPhone Apple Log 2 原片为 bt2020nc + 未指定传输/原色，不强制标记会被播放器误判色彩。
@@ -127,3 +133,5 @@ python3 "<skill目录>/scripts/batch_grade.py" "<素材文件夹路径>"
 - `assets/junhui_cooltravel_v2.cube`：俊晖风格创意 LUT（33 阶，基于两期正片 100 帧采样标定）。
 - `assets/_composed/`：运行时生成的「官方还原表 → 俊晖创意表」65 阶复合 LUT 缓存（自动生成，不纳入版本库）。
 - `scripts/batch_grade.py`：扫描、品牌/曲线识别、选表、复合 LUT 烘焙、批量编码与 md 报告脚本。
+- `scripts/gpu_grade.swift`：macOS Metal GPU 调色 + 硬件编码工具源码（首次运行自动编译到 `assets/_bin/`，`--selftest` 可自检；不入版本库）。
+- `assets/_bin/`：运行时自动编译的 GPU 工具缓存（自动生成，不纳入版本库）。

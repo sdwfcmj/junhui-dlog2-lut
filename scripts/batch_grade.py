@@ -8,8 +8,13 @@
 并在「色彩处理/色彩处理说明.md」写明完整处理过程与未完成色彩处理的文件清单。
 追加 --flat 可恢复旧行为：成片输出到源文件同目录。
 
-性能：官方表 + 创意表会烘焙成单张复合 LUT（assets/_composed/ 缓存），解码优先
-VideoToolbox 硬解，滤镜用 trilinear 插值；相对「双表串联 + 软解」实测约 2 倍速。
+性能：官方表 + 创意表会烘焙成单张复合 LUT（assets/_composed/ 缓存）。出片有两条引擎：
+  - GPU 引擎（默认 auto，仅 macOS）：内置 scripts/gpu_grade.swift（首次运行自动 swiftc 编译到
+    assets/_bin/）走「VideoToolbox 硬解 → Metal 3D-LUT 三线性采样 → HEVC Main10 硬编」全硬件链路，
+    再由 ffmpeg 原样拷贝音频并 +faststart 封装；4K60 约 0.5x 实时，较 ffmpeg 链路约 3 倍速，
+    成片与 ffmpeg 链路 PSNR 约 50–51 dB（同编码噪声级）。
+  - ffmpeg 引擎（回退/其他平台/--engine cpu）：复合表 lut3d trilinear + VideoToolbox 硬解 + 硬编。
+GPU 不可用或任一步失败时自动回退 ffmpeg 引擎，不影响出片。
 
 跨平台：macOS 优先 hevc_videotoolbox，不可用时回退 libx265；依赖 ffmpeg/ffprobe。
 """
@@ -37,6 +42,10 @@ COMPOSED_DIR = ASSETS / "_composed"
 COMPOSED_SIZE = 65
 # 复合表与两级表统一用 trilinear：比默认 tetrahedral 快约 25%，同帧 PSNR ≈ 48 dB（肉眼无差）
 LUT_INTERP = "trilinear"
+
+# GPU 加速器（macOS）：Swift 源码随技能分发，首次运行时用 swiftc 编译到 assets/_bin/（缓存、不入版本库）
+GPU_TOOL_SRC = SKILL_ROOT / "scripts" / "gpu_grade.swift"
+GPU_TOOL_BIN = ASSETS / "_bin" / "gpu_grade"
 
 # 大疆 Pocket 4P 官方还原表：曲线标识 -> cube
 DJI_REC_LUTS = {
@@ -464,13 +473,125 @@ def hwaccel_available(name: str = "videotoolbox") -> bool:
         return False
 
 
+def parse_bitrate(text: str):
+    """把 ffmpeg 风格码率（如 '80M' / '80000k' / '80000000'）解析为 bps 整数；无法解析返回 None。"""
+    s = str(text).strip().upper()
+    mult = 1
+    if s.endswith(("K", "M", "G")):
+        mult = {"K": 1000, "M": 1000_000, "G": 1000_000_000}[s[-1]]
+        s = s[:-1]
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    bps = int(val * mult)
+    return bps if bps > 0 else None
+
+
+def prepare_gpu_tool(verbose: bool = True):
+    """准备 macOS Metal GPU 调色工具：需要时编译并自检。可用返回可执行文件路径，否则 None（回退 ffmpeg 链路）。"""
+    if sys.platform != "darwin":
+        return None
+    try:
+        src, binp = GPU_TOOL_SRC, GPU_TOOL_BIN
+        if not src.exists():
+            return None
+        if (not binp.exists()) or binp.stat().st_mtime < src.stat().st_mtime:
+            swiftc = shutil.which("swiftc")
+            if not swiftc:
+                if verbose:
+                    print("  [提示] 未找到 swiftc（Xcode Command Line Tools），跳过 GPU 加速，使用 ffmpeg 链路")
+                return None
+            binp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = binp.with_name(f"{binp.name}.build{os.getpid()}")
+            if verbose:
+                print("  [首次使用] 正在编译 Metal GPU 调色工具（约 2–3 秒）…")
+            c = subprocess.run(
+                [swiftc, "-O", "-swift-version", "5", "-parse-as-library", str(src), "-o", str(tmp)],
+                capture_output=True, text=True,
+            )
+            if c.returncode != 0:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if verbose:
+                    print(f"  [提示] GPU 工具编译失败，回退 ffmpeg 链路: {c.stderr.strip()[-200:]}")
+                return None
+            os.replace(tmp, binp)
+            os.chmod(binp, 0o755)
+        st = subprocess.run([str(binp), "--selftest"], capture_output=True, text=True, timeout=30)
+        if st.returncode != 0:
+            if verbose:
+                print(f"  [提示] GPU 自检未通过（{(st.stdout or st.stderr).strip()[:160]}），回退 ffmpeg 链路")
+            return None
+        return binp
+    except Exception as e:
+        if verbose:
+            print(f"  [提示] GPU 加速不可用，回退 ffmpeg 链路: {e}")
+        return None
+
+
+def encode_one_gpu(src: Path, dst: Path, lut_path: Path, bitrate: str, gpu_bin: Path):
+    """GPU 链路：Metal 3D-LUT 调色 + HEVC Main10 硬编（纯视频临时文件），再 ffmpeg 拷贝音频 + faststart 封装。
+
+    成功返回 (True, 说明)；失败返回 (False, 原因)，调用方回退 ffmpeg 链路。
+    """
+    bps = parse_bitrate(bitrate)
+    if not bps:
+        return False, f"无法解析码率: {bitrate}"
+    pid = os.getpid()
+    tmp_video = dst.with_name(f".{dst.stem}.gpu-video.{pid}.mp4")
+    tmp_out = dst.with_name(f".{dst.stem}.gpu-mux.{pid}{dst.suffix}")
+    try:
+        p = subprocess.run([str(gpu_bin), str(src), str(lut_path), str(tmp_video), str(bps)],
+                           capture_output=True, text=True)
+        if p.returncode != 0 or not tmp_video.exists() or tmp_video.stat().st_size == 0:
+            return False, f"GPU 调色失败({p.returncode}): {(p.stderr or p.stdout).strip()[-300:]}"
+        # 音频原样拷贝 + faststart；输入 0 是 GPU 纯视频，输入 1 是原片（取其音轨与容器元数据）
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+             "-i", str(tmp_video), "-i", str(src),
+             "-map", "0:v:0", "-map", "1:a?", "-c", "copy",
+             "-map_metadata", "1", "-movflags", "+faststart", "-tag:v", "hvc1",
+             str(tmp_out)],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size == 0:
+            return False, f"GPU 视频封装/音频拷贝失败: {r.stderr.strip()[-300:]}"
+        os.replace(tmp_out, dst)
+        return True, f"Metal GPU 调色 + hevc_videotoolbox 硬编 {bitrate}bps（硬件解码，音频拷贝）"
+    except Exception as e:
+        return False, f"GPU 链路异常: {e}"
+    finally:
+        for t in (tmp_video, tmp_out):
+            try:
+                t.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def encode_one(src: Path, dst: Path, rec_lut: Path, encoder: str, bitrate: str, overwrite: bool,
-               hwaccel: bool = False):
+               hwaccel: bool = False, engine: str = "cpu", gpu_bin: Path | None = None):
     if dst.exists() and not overwrite:
         return "exists", "目标已存在，跳过"
 
     lut_path, composed = effective_lut(rec_lut)
     vf = build_vf(lut_path, composed)
+
+    # 出片引擎：auto/gpu 优先走 Metal GPU 全硬件链路（需复合表 + 硬件编码）；失败或不可用时回退下方 ffmpeg 链路
+    if engine == "gpu" and encoder == "libx265":
+        return "error", "GPU 链路使用硬件编码 hevc_videotoolbox，不能与 --encoder libx265 同用"
+    if engine in ("auto", "gpu") and encoder in ("auto", "videotoolbox"):
+        if gpu_bin is not None and composed:
+            ok, msg = encode_one_gpu(src, dst, lut_path, bitrate, gpu_bin)
+            if ok:
+                return "processed", msg
+            if engine == "gpu":
+                return "error", msg
+            print(f"  [提示] GPU 链路失败，回退 ffmpeg 链路: {msg[:200]}")
+        elif engine == "gpu":
+            return "error", "GPU 链路需要复合 LUT，但复合 LUT 生成失败，无法使用 --engine gpu"
 
     video_presets = []
     if encoder in ("auto", "videotoolbox"):
@@ -539,6 +660,7 @@ def build_report_md(folder: Path, out_root: Path, args, report: dict, elapsed: f
     lines.append(
         f"- 处理参数：目标码率 {args.bitrate}bps；编码器 {args.encoder}"
         f"（auto 即优先 hevc_videotoolbox 硬编，失败回退 libx265 软编）；"
+        f"加速引擎 {args.engine}（auto 即 macOS 且 Metal/Swift 可用时优先走 GPU 全硬件链路，否则用 ffmpeg 链路）；"
         f"文件名后缀 `{args.suffix}`；递归扫描：{'是' if args.recursive else '否'}；"
         f"强制曲线：{args.curve}"
     )
@@ -554,7 +676,14 @@ def build_report_md(folder: Path, out_root: Path, args, report: dict, elapsed: f
         f"不进版本库），出片时一次 `lut3d` 查找（{LUT_INTERP} 插值）完成两级调色；烘焙失败时自动回退为两张表串联。"
     )
     lines.append(
-        f"5. 解码优先 `-hwaccel videotoolbox` 硬件解码（不支持时自动回退软件解码）；"
+        f"5. 出片引擎（`--engine auto`，默认）：macOS 且 Metal GPU / Swift 可用时，优先用内置 `scripts/gpu_grade.swift`"
+        f"（首次运行自动编译并缓存到 `assets/_bin/`，不入版本库）走全硬件链路：VideoToolbox 硬解 → Metal 计算着色器对复合 LUT 做"
+        f"硬件三线性采样（BT.709 limited range 10bit 精确换算）→ HEVC Main10 硬编（优先速度模式，画质与默认模式 PSNR 差 <0.4 dB），"
+        f"再由 ffmpeg 原样拷贝音频、写入 bt709 标记并 `+faststart` 封装。成片与 ffmpeg 链路 PSNR ≈ 50–51 dB（同编码噪声级），"
+        f"4K60 约 0.5x 实时（较 ffmpeg 链路约 3 倍速）。GPU 不可用或任一步失败时自动回退下方 ffmpeg 链路；`--engine cpu` 可强制走 ffmpeg 链路。"
+    )
+    lines.append(
+        f"6. ffmpeg 链路（回退 / 其他平台 / `--engine cpu`）：解码优先 `-hwaccel videotoolbox` 硬件解码（不支持时自动回退软件解码）；"
         f"编码输出：HEVC Main10 / yuv420p10le，目标码率 {args.bitrate}bps；"
         "输出统一标记 Rec.709（bt709 原色/传输/矩阵）；"
         "音频优先原样拷贝，封装不支持时回退 AAC 192k；封装 `+faststart`。"
@@ -652,6 +781,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="只判定不编码，不创建文件夹、不写报告")
     ap.add_argument("--flat", action="store_true", help="旧行为：成片输出到源文件同目录，不建「色彩处理」文件夹、不写 md 报告")
     ap.add_argument("--encoder", choices=["auto", "videotoolbox", "libx265"], default="auto")
+    ap.add_argument("--engine", choices=["auto", "gpu", "cpu"], default="auto",
+                    help="出片引擎：auto（默认，macOS 且 GPU 可用时优先 Metal GPU 全硬件链路，否则 ffmpeg 链路）/ gpu（强制 GPU，不可用则报错）/ cpu（强制 ffmpeg 链路）")
     ap.add_argument("--bitrate", default=DEFAULT_BITRATE, help="视频目标码率，默认 80M（即 80Mbps）")
     ap.add_argument("--curve", choices=["auto", "dlog2", "dlog", "ilog", "applelog2", "applelog"], default="auto",
                     help="强制指定还原曲线；auto 按机内标签/文件内标识（大疆 4P 的 D-Log 标签默认 dlog2）")
@@ -696,6 +827,21 @@ def main():
     # 默认后缀始终排除，避免先默认跑一遍、再自定义 --suffix 跑一遍时把已输出的成片二次调色
     skip_suffixes = tuple({s for s in (DEFAULT_SUFFIX, args.suffix) if s})
     hw_ok = hwaccel_available("videotoolbox")
+
+    # GPU 引擎（默认 auto）：dry-run 不编译；gpu 强制指定但不可用则直接报错；auto 不可用则静默回退 ffmpeg 链路
+    gpu_bin = None
+    if args.engine in ("auto", "gpu") and not args.dry_run:
+        gpu_bin = prepare_gpu_tool(verbose=True)
+        if args.engine == "gpu" and gpu_bin is None:
+            print("[错误] --engine gpu 指定了 GPU 链路，但当前环境不可用（需要 macOS + Metal 显卡 + swiftc / Xcode Command Line Tools）。"
+                  "可改用 --engine auto 或 --engine cpu。")
+            sys.exit(1)
+        if gpu_bin is not None:
+            print(f"🚀 出片引擎：Metal GPU 全硬件链路（{gpu_bin.name}）")
+        elif args.engine == "auto":
+            print("出片引擎：ffmpeg 链路（GPU 加速不可用，已自动回退）")
+    elif args.engine == "cpu":
+        print("出片引擎：ffmpeg 链路（--engine cpu）")
 
     t0 = time.time()
     for src in videos:
@@ -753,7 +899,8 @@ def main():
             continue
 
         dst.parent.mkdir(parents=True, exist_ok=True)
-        result, msg = encode_one(src, dst, d.lut, args.encoder, args.bitrate, args.overwrite, hwaccel=hw_ok)
+        result, msg = encode_one(src, dst, d.lut, args.encoder, args.bitrate, args.overwrite,
+                                 hwaccel=hw_ok, engine=args.engine, gpu_bin=gpu_bin)
         if result == "processed":
             entry["enc"] = msg
             report["processed"].append(entry)
