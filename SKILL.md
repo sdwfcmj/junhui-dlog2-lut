@@ -1,6 +1,6 @@
 ---
 name: junhui-dlog2-lut
-description: 批量把大疆 DJI Osmo Pocket 4P（D-Log2 / D-Log）、影石 Insta360 Ace Pro 3（I-Log）与 Apple iPhone（Apple Log 2 / Apple Log）的 Log 视频素材套「对应官方→Rec.709 还原 LUT + 俊晖 CoolTravel 浓郁旅拍创意 LUT」双 LUT 调色。当用户给出一个素材文件夹，要求把里面的 Log 视频统一调成俊晖风格、批量出片时使用：脚本自动判定品牌与 Log 曲线并选对应官方还原表，码率 80Mbps，成片输出到素材文件夹下新建的「色彩处理」子文件夹（文件名加 -junhuilut 后缀），并在「色彩处理/色彩处理说明.md」写明完整处理过程及所有未完成色彩处理的文件与原因。适用于 macOS 本机与 Mac mini 等其他 Mac 设备（macOS 上自动启用 Metal GPU 全硬件加速，较纯 ffmpeg 链路约 3 倍速，画质不变）。
+description: 批量把大疆 DJI Osmo Pocket 4P（D-Log2 / D-Log）、影石 Insta360 Ace Pro 3（I-Log）与 Apple iPhone（Apple Log 2 / Apple Log）的 Log 视频素材套「对应官方→Rec.709 还原 LUT + 俊晖 CoolTravel 浓郁旅拍创意 LUT」双 LUT 调色。当用户给出一个素材文件夹，要求把里面的 Log 视频统一调成俊晖风格、批量出片时使用：脚本自动判定品牌与 Log 曲线并选对应官方还原表，码率 80Mbps，成片输出到素材文件夹下新建的「色彩处理」子文件夹（文件名加 -junhuilut 后缀），并在「色彩处理/色彩处理说明.md」写明完整处理过程及所有未完成色彩处理的文件与原因。素材过曝时可加 `--dim-highlights <EV>` 只压中高光、保护阴影地降低亮度。适用于 macOS 本机与 Mac mini 等其他 Mac 设备（macOS 上自动启用 Metal GPU 全硬件加速，较纯 ffmpeg 链路约 3 倍速，画质不变）。
 ---
 
 # 俊晖风格双 LUT 批量调色（大疆 D-Log2 / D-Log + 影石 I-Log + Apple iPhone Apple Log 2 / Apple Log）
@@ -25,6 +25,7 @@ python3 "<skill目录>/scripts/batch_grade.py" "<素材文件夹路径>"
 - 递归处理子文件夹：追加 `--recursive`（成片在「色彩处理」内按相对路径镜像子目录）。
 - 覆盖已存在的输出：追加 `--overwrite`。
 - 强制指定还原曲线：追加 `--curve dlog2` / `--curve dlog`（大疆）、`--curve ilog`（影石）或 `--curve applelog2` / `--curve applelog`（Apple），默认 `auto`。
+- 素材过曝时压暗亮度：追加 `--dim-highlights <EV>`（单位 EV，如 `--dim-highlights 1.1`，建议 0.8–1.4；默认 0 关闭）。只压中高光、阴影保护，详见下方「过曝压暗」。
 - 旧版行为（成片放源文件同目录、不建「色彩处理」、不写 md）：追加 `--flat`。
 - 指定出片引擎：`--engine auto`（默认，macOS 且 GPU 可用时优先 GPU）/ `--engine gpu`（强制 GPU，不可用报错）/ `--engine cpu`（强制 ffmpeg 链路）。
 
@@ -94,6 +95,17 @@ ffmpeg 链路滤镜链（复合表）：`lut3d=interp=trilinear:file=<复合表>
 | `--engine` | `auto`（默认，macOS 且 GPU 可用时优先 Metal GPU 全硬件链路，否则 ffmpeg 链路）/ `gpu`（强制 GPU，不可用报错）/ `cpu`（强制 ffmpeg 链路） |
 | `--bitrate` | 视频目标码率，默认 `80M`（即 80Mbps） |
 | `--curve` | `auto`（默认）/ `dlog2` / `dlog` / `ilog` / `applelog2` / `applelog`，强制指定还原曲线 |
+| `--dim-highlights` | 过曝压暗，单位 EV，默认 `0`（关闭），取值范围 0–3，建议 0.8–1.4。只压中高光、阴影保护，烘焙进复合 LUT，GPU / ffmpeg 链路同样生效、速度不变 |
+
+## 过曝压暗（`--dim-highlights`，可选）
+
+当素材本身曝光偏高（套完双 LUT 后大面积发白、高光贴顶、颜色发灰发淡），用 `--dim-highlights <EV>` 把中高光按曝光档位压暗：
+
+- **阴影保护**：复合 LUT 输出（Rec.709 显示编码值）转线性光后，按像素亮度加权压曝光——显示亮度 ≤ 30% 灰（≈8-bit 77）的暗部**完全不动**；≥ 55% 灰（≈8-bit 140）的中高光按 `2^-EV` 压暗；中间 smoothstep 平滑过渡。线性 RGB 同比缩放，保色相不偏色。
+- **烘焙进复合表**：压暗与「官方还原 → 俊晖创意」一起烘焙进同一张 65 阶复合表（缓存名带 `_dim<EV>` 后缀，如 `..._65_dim1.1.cube`），GPU 与 ffmpeg 两条链路同样生效，速度不变；不加该参数时缓存与行为完全不变（默认关闭）。
+- **为什么不用全局降曝光**：同一条素材往往「室外过曝、室内/车内正常」，全局降曝光会把暗部压死；按亮度加权的压暗只动中高光，亮场景回到正常反差，暗场景基本不变。
+- **怎么选 EV**：先看几帧亮场景套 LUT 后的观感/亮度——典型过曝（平均亮度 200+ / 255、中位 220+）用 `1.0–1.2`；轻度偏亮用 `0.6–0.8`；压完仍偏亮再加到 `1.3–1.5`；超过 1.5 通常会让天空发灰发闷。`--dry-run` 不编码，但可用于确认参数校验；改 EV 后重跑需加 `--overwrite` 覆盖旧成片（不同 EV 的复合表缓存互不覆盖）。
+- 实测（iPhone 17 Pro Max Apple Log 2 过曝素材，`--dim-highlights 1.1`）：室外平均亮度 205–220 → 约 150–165，白色墙面/天空恢复层次、颜色不再发灰；室内暗场景（平均 30–80）亮度变化 < 5%，车内人物肤色仅轻微变深。
 
 ## 输出规则
 
@@ -118,6 +130,7 @@ ffmpeg 链路滤镜链（复合表）：`lut3d=interp=trilinear:file=<复合表>
 - 成片仍保留原相机元数据，重复扫描本会被再次识别为 Log 素材；脚本已自动跳过文件名带输出后缀的成片（默认 `-junhuilut` 始终排除，自定义 `--suffix` 同步生效），单独归入「已是本技能输出，跳过」并注明，避免二次调色。
 - 切段/转封装（`-c copy`）可能丢失相机自定义 gamma 标签，导致被判为「待人工确认」；请对相机直出原片整批处理。
 - 创意 LUT 为近似风格模拟；若需调整浓淡、冷暖，修改 `assets/junhui_cooltravel_v2.cube` 后重新运行即可。
+- 素材过曝（成片大面积发白、高光贴顶）时加 `--dim-highlights <EV>`（建议 0.8–1.4）只压中高光、阴影保护；换 EV 重跑记得加 `--overwrite`。
 - 若新素材来自其他大疆机型、使用 D-Log M，或其他影石机型，先确认其 Log 曲线并补对应官方还原表（放进 `assets/` 并在脚本 `INSTA360_REC_LUTS` / `DJI_REC_LUTS` 中登记），不要跨机型套用还原表。
 - 影石 Ace Pro 3 官方 I-Log 还原表已内置（用户提供的官方包 v2.0，2026-05-20，取其中 `Rec709_BT1886_s65` 版本）；官方包里的 HLG / PQ（Rec.2020）版本未纳入，因本技能输出 SDR Rec.709。切勿用 Ace Pro 2 的表替代 Ace Pro 3。
 - Apple 官方 LUT 已内置：`Apple_Log_2_LUTs` 包（v1.0，2025-09）的 `AppleLog2ToRec709-v1.0.cube` 与 `AppleLogLUTsv1.0` 包的 `AppleLogToRec709-v1.0.cube`；Apple 官方下载入口在 Apple Developer 下载页（需 Apple ID 登录），本仓库内置文件来自公开镜像。两张表仅用于 Apple Log 2 / Apple Log 还原 Rec.709，勿与 DJI / 影石表混用。

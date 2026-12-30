@@ -43,6 +43,12 @@ COMPOSED_SIZE = 65
 # 复合表与两级表统一用 trilinear：比默认 tetrahedral 快约 25%，同帧 PSNR ≈ 48 dB（肉眼无差）
 LUT_INTERP = "trilinear"
 
+# 过曝压暗（--dim-highlights，单位 EV）：只压中高光、阴影保护，烘焙进复合表输出端。
+# 显示编码值（Rec.709 OETF）<= DIM_SHADOW_Y 的暗部不动；>= DIM_FULL_Y 的中高光按 2^(-EV) 压暗；
+# 中间按亮度 smoothstep 过渡；在线性光里对 RGB 同比缩放（保色相、不偏色）。
+DIM_SHADOW_Y = 0.30
+DIM_FULL_Y = 0.55
+
 # GPU 加速器（macOS）：Swift 源码随技能分发，首次运行时用 swiftc 编译到 assets/_bin/（缓存、不入版本库）
 GPU_TOOL_SRC = SKILL_ROOT / "scripts" / "gpu_grade.swift"
 GPU_TOOL_BIN = ASSETS / "_bin" / "gpu_grade"
@@ -412,11 +418,38 @@ def _cube_interp(n: int, vals, r: float, g: float, b: float):
     return out
 
 
-def compose_cube(official: Path, creative: Path, out: Path, size: int = COMPOSED_SIZE) -> Path:
-    """把两张 LUT 烘焙成一张复合表：out(x) = creative(official(x))，中间值按 lut3d 语义钳到 [0,1]。"""
+def _rec709_decode(y: float) -> float:
+    """Rec.709 OETF 逆函数（显示编码值 → 线性光）。"""
+    return y / 4.5 if y <= 0.081 else ((y + 0.099) / 1.099) ** (1.0 / 0.45)
+
+
+def _rec709_encode(l: float) -> float:
+    """线性光 → Rec.709 显示编码值（钳到 [0,1]）。"""
+    l = 0.0 if l < 0 else (1.0 if l > 1 else l)
+    return 4.5 * l if l <= 0.018 else 1.099 * (l ** 0.45) - 0.099
+
+
+def _dim_gain(r: float, g: float, b: float, k: float, lo: float, hi: float) -> float:
+    """线性光下按亮度加权的曝光压暗增益：暗部 1.0，中高光 1-k，中间 smoothstep 过渡。"""
+    y = 0.2126 * _rec709_decode(r) + 0.7152 * _rec709_decode(g) + 0.0722 * _rec709_decode(b)
+    t = (y - lo) / (hi - lo)
+    t = 0.0 if t < 0 else (1.0 if t > 1 else t)
+    return 1.0 - k * (t * t * (3.0 - 2.0 * t))
+
+
+def compose_cube(official: Path, creative: Path, out: Path, size: int = COMPOSED_SIZE,
+                 dim_ev: float = 0.0) -> Path:
+    """把两张 LUT 烘焙成一张复合表：out(x) = creative(official(x))，中间值按 lut3d 语义钳到 [0,1]。
+
+    dim_ev > 0 时在创意表输出端再做一层「中高光压暗、阴影保护」的曝光修正（线性光增益 2^-dim_ev），
+    等效于对过曝素材整体降曝光但暗部基本不动；结果直接烘焙进同一张表，GPU / ffmpeg 链路都生效。
+    """
     on, ov = load_cube(official)
     cn, cv = load_cube(creative)
     inv = 1.0 / (size - 1)
+    dim_k = 1.0 - 2.0 ** (-dim_ev) if dim_ev > 0 else 0.0
+    dim_lo = _rec709_decode(DIM_SHADOW_Y)
+    dim_hi = _rec709_decode(DIM_FULL_Y)
     lines = []
     for bi in range(size):
         b = bi * inv
@@ -429,14 +462,20 @@ def compose_cube(official: Path, creative: Path, out: Path, size: int = COMPOSED
                 v1 = 0.0 if v[1] < 0 else (1.0 if v[1] > 1 else v[1])
                 v2 = 0.0 if v[2] < 0 else (1.0 if v[2] > 1 else v[2])
                 y = _cube_interp(cn, cv, v0, v1, v2)
-                lines.append("%.6f %.6f %.6f" % (
-                    0.0 if y[0] < 0 else (1.0 if y[0] > 1 else y[0]),
-                    0.0 if y[1] < 0 else (1.0 if y[1] > 1 else y[1]),
-                    0.0 if y[2] < 0 else (1.0 if y[2] > 1 else y[2]),
-                ))
+                y0 = 0.0 if y[0] < 0 else (1.0 if y[0] > 1 else y[0])
+                y1 = 0.0 if y[1] < 0 else (1.0 if y[1] > 1 else y[1])
+                y2 = 0.0 if y[2] < 0 else (1.0 if y[2] > 1 else y[2])
+                if dim_k > 0:
+                    gain = _dim_gain(y0, y1, y2, dim_k, dim_lo, dim_hi)
+                    if gain < 1.0:
+                        y0 = _rec709_encode(_rec709_decode(y0) * gain)
+                        y1 = _rec709_encode(_rec709_decode(y1) * gain)
+                        y2 = _rec709_encode(_rec709_decode(y2) * gain)
+                lines.append("%.6f %.6f %.6f" % (y0, y1, y2))
     tmp = out.with_suffix(".tmp")
     with tmp.open("w", encoding="utf-8") as f:
-        f.write(f'TITLE "composed {official.stem} -> {creative.stem} ({size})"\n')
+        dim_note = f" dim-highlights={dim_ev:g}EV" if dim_ev > 0 else ""
+        f.write(f'TITLE "composed {official.stem} -> {creative.stem} ({size}){dim_note}"\n')
         f.write(f"LUT_3D_SIZE {size}\n")
         f.write("DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n")
         f.write("\n".join(lines))
@@ -445,20 +484,22 @@ def compose_cube(official: Path, creative: Path, out: Path, size: int = COMPOSED
     return out
 
 
-def effective_lut(rec_lut: Path):
+def effective_lut(rec_lut: Path, dim_ev: float = 0.0):
     """返回 (实际使用的 LUT 路径, 是否复合单表)。
 
     优先把「官方还原表 → 俊晖创意表」烘焙成单张 65 阶复合表（缓存于 assets/_composed/，
-    源表更新时自动重建）；任何异常都回退为两张表串联，不影响出片。
+    源表更新时自动重建；启用 --dim-highlights 时压暗一并烘焙进表，缓存名带 _dim<EV> 后缀）；
+    任何异常都回退为两张表串联，不影响出片。
     """
     try:
         COMPOSED_DIR.mkdir(parents=True, exist_ok=True)
-        dst = COMPOSED_DIR / f"{rec_lut.stem}__{JUNHUI_LUT.stem}_{COMPOSED_SIZE}.cube"
+        tag = f"_dim{dim_ev:g}" if dim_ev > 0 else ""
+        dst = COMPOSED_DIR / f"{rec_lut.stem}__{JUNHUI_LUT.stem}_{COMPOSED_SIZE}{tag}.cube"
         fresh = (dst.exists()
                  and dst.stat().st_size > 0
                  and dst.stat().st_mtime >= max(rec_lut.stat().st_mtime, JUNHUI_LUT.stat().st_mtime))
         if not fresh:
-            compose_cube(rec_lut, JUNHUI_LUT, dst, COMPOSED_SIZE)
+            compose_cube(rec_lut, JUNHUI_LUT, dst, COMPOSED_SIZE, dim_ev=dim_ev)
         return dst, True
     except Exception as e:  # 烘焙失败不应阻断出片
         print(f"  [提示] 复合 LUT 生成失败，回退双 LUT 串联: {e}")
@@ -572,11 +613,12 @@ def encode_one_gpu(src: Path, dst: Path, lut_path: Path, bitrate: str, gpu_bin: 
 
 
 def encode_one(src: Path, dst: Path, rec_lut: Path, encoder: str, bitrate: str, overwrite: bool,
-               hwaccel: bool = False, engine: str = "cpu", gpu_bin: Path | None = None):
+               hwaccel: bool = False, engine: str = "cpu", gpu_bin: Path | None = None,
+               dim_ev: float = 0.0):
     if dst.exists() and not overwrite:
         return "exists", "目标已存在，跳过"
 
-    lut_path, composed = effective_lut(rec_lut)
+    lut_path, composed = effective_lut(rec_lut, dim_ev)
     vf = build_vf(lut_path, composed)
 
     # 出片引擎：auto/gpu 优先走 Metal GPU 全硬件链路（需复合表 + 硬件编码）；失败或不可用时回退下方 ffmpeg 链路
@@ -662,7 +704,8 @@ def build_report_md(folder: Path, out_root: Path, args, report: dict, elapsed: f
         f"（auto 即优先 hevc_videotoolbox 硬编，失败回退 libx265 软编）；"
         f"加速引擎 {args.engine}（auto 即 macOS 且 Metal/Swift 可用时优先走 GPU 全硬件链路，否则用 ffmpeg 链路）；"
         f"文件名后缀 `{args.suffix}`；递归扫描：{'是' if args.recursive else '否'}；"
-        f"强制曲线：{args.curve}"
+        f"强制曲线：{args.curve}；"
+        f"过曝压暗：{(f'-{args.dim_highlights:g} EV（仅压中高光，阴影保护）' if args.dim_highlights > 0 else '未启用')}"
     )
     lines.append(f"- 本次耗时：{elapsed:.1f} 秒")
     lines.append("")
@@ -675,6 +718,13 @@ def build_report_md(folder: Path, out_root: Path, args, report: dict, elapsed: f
         f"4. 两张表在首次运行时烘焙成**单张 {COMPOSED_SIZE} 阶复合 LUT**（缓存于 `assets/_composed/`，自动生成、可删重建，"
         f"不进版本库），出片时一次 `lut3d` 查找（{LUT_INTERP} 插值）完成两级调色；烘焙失败时自动回退为两张表串联。"
     )
+    if args.dim_highlights > 0:
+        lines.append(
+            f"4b. **过曝压暗（`--dim-highlights {args.dim_highlights:g}`，即 -{args.dim_highlights:g} EV）**：在创意表输出端（Rec.709 显示编码值）"
+            f"转线性光后按亮度加权压曝光——显示亮度 ≤ {DIM_SHADOW_Y:.0%} 的暗部不动、≥ {DIM_FULL_Y:.0%} 的中高光按 2^-{args.dim_highlights:g} 压暗、"
+            f"中间 smoothstep 平滑过渡，线性 RGB 同比缩放（保色相不偏色）；结果与复合表一起烘焙成同一张表（缓存文件名带 `_dim{args.dim_highlights:g}` 后缀），"
+            f"GPU 与 ffmpeg 两条链路同样生效，速度不变。用于救过曝素材：高光回到正常亮度、暗部不被压死。"
+        )
     lines.append(
         f"5. 出片引擎（`--engine auto`，默认）：macOS 且 Metal GPU / Swift 可用时，优先用内置 `scripts/gpu_grade.swift`"
         f"（首次运行自动编译并缓存到 `assets/_bin/`，不入版本库）走全硬件链路：VideoToolbox 硬解 → Metal 计算着色器对复合 LUT 做"
@@ -786,7 +836,13 @@ def main():
     ap.add_argument("--bitrate", default=DEFAULT_BITRATE, help="视频目标码率，默认 80M（即 80Mbps）")
     ap.add_argument("--curve", choices=["auto", "dlog2", "dlog", "ilog", "applelog2", "applelog"], default="auto",
                     help="强制指定还原曲线；auto 按机内标签/文件内标识（大疆 4P 的 D-Log 标签默认 dlog2）")
+    ap.add_argument("--dim-highlights", type=float, default=0.0, metavar="EV",
+                    help="过曝压暗（单位 EV，默认 0 关闭，建议 0.8–1.4）：只压中高光、阴影保护——显示亮度 ≤30%% 灰的暗部不动，"
+                         "≥55%% 灰的中高光按 2^-EV 压暗，中间平滑过渡；烘焙进复合 LUT，GPU / ffmpeg 链路同样生效、速度不变")
     args = ap.parse_args()
+    if not (0.0 <= args.dim_highlights <= 3.0):
+        print("[错误] --dim-highlights 取值范围 0–3（EV），0 表示关闭。")
+        sys.exit(1)
 
     folder = Path(args.folder).expanduser().resolve()
     if not folder.is_dir():
@@ -844,6 +900,8 @@ def main():
         print("出片引擎：ffmpeg 链路（--engine cpu）")
 
     t0 = time.time()
+    if args.dim_highlights > 0:
+        print(f"🌤️ 过曝压暗：中高光 -{args.dim_highlights:g} EV（阴影 ≤{DIM_SHADOW_Y:.0%} 灰不动，≥{DIM_FULL_Y:.0%} 灰全量压暗，烘焙进复合 LUT）")
     for src in videos:
         rel = src.relative_to(folder)
         rel_s = str(rel)
@@ -900,7 +958,8 @@ def main():
 
         dst.parent.mkdir(parents=True, exist_ok=True)
         result, msg = encode_one(src, dst, d.lut, args.encoder, args.bitrate, args.overwrite,
-                                 hwaccel=hw_ok, engine=args.engine, gpu_bin=gpu_bin)
+                                 hwaccel=hw_ok, engine=args.engine, gpu_bin=gpu_bin,
+                                 dim_ev=args.dim_highlights)
         if result == "processed":
             entry["enc"] = msg
             report["processed"].append(entry)
