@@ -99,6 +99,7 @@ python3 scripts/batch_grade.py "/素材文件夹" --recursive
 | `--engine` | `auto`（默认，macOS 且 GPU 可用时优先 Metal GPU 全硬件链路，否则 ffmpeg 链路）/ `gpu`（强制 GPU，不可用报错）/ `cpu`（强制 ffmpeg 链路） |
 | `--bitrate` | 视频目标码率，默认 `80M`（80Mbps） |
 | `--curve` | `auto`（默认）/ `dlog2` / `dlog` / `ilog` / `applelog2` / `applelog`，强制指定还原曲线 |
+| `--dim-highlights` | 过曝压暗，单位 EV，默认 `0`（关闭），建议 `0.8–1.4`：只压中高光（≥55% 灰按 `2^-EV` 压暗）、阴影保护（≤30% 灰不动），中间 smoothstep 过渡；烘焙进复合 LUT（缓存名带 `_dim<EV>` 后缀），GPU / ffmpeg 链路同样生效、速度不变 |
 
 ## 识别与选表规则
 
